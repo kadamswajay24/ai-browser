@@ -1,7 +1,8 @@
 # AI Browser
 
 A real Chromium-powered desktop browser with an integrated autonomous AI agent.
-Built with Electron + Chromium. Uses your local Ollama (`qwen2.5:3b`) — no paid APIs.
+Built with Electron + Chromium. Uses Google Gemini (`gemini-3.5-flash-lite`) by default,
+with local Ollama available as an alternative.
 
 ---
 
@@ -12,8 +13,9 @@ Built with Electron + Chromium. Uses your local Ollama (`qwen2.5:3b`) — no pai
 | Windows 10/11 | 64-bit | Primary target |
 | Node.js | 18+ | [nodejs.org](https://nodejs.org) |
 | npm | 8+ | Bundled with Node |
-| Ollama | latest | [ollama.ai](https://ollama.ai) |
-| qwen2.5:3b model | — | `ollama pull qwen2.5:3b` |
+| Google Gemini API key | — | Configure in AI Sidebar → Settings |
+| Ollama (optional) | latest | [ollama.ai](https://ollama.ai) |
+| qwen2.5:3b model (optional) | — | `ollama pull qwen2.5:3b` |
 
 Recommended hardware: 16 GB RAM, Intel Core i3-1215U or better (matches your machine).
 
@@ -21,7 +23,16 @@ Recommended hardware: 16 GB RAM, Intel Core i3-1215U or better (matches your mac
 
 ## Quick Start
 
-### 1. Install Ollama and the model
+### 1. Configure an AI provider
+
+Gemini is the default provider. Get an API key from [Google AI Studio](https://aistudio.google.com/apikey),
+open AI Sidebar → Settings, choose Google Gemini, enter the key, and save. The app encrypts
+the key in its local Electron store via `safeStorage`; it is never sent to the renderer after saving.
+Gemini requests send the inspected question/page text to Google's API.
+
+To work offline or use a local model, choose Ollama in Settings instead.
+
+### 2. (Optional) Install Ollama and the model
 
 ```bat
 # Install Ollama from https://ollama.ai/download
@@ -31,7 +42,7 @@ ollama pull qwen2.5:3b
 ollama run qwen2.5:3b "Hello"
 ```
 
-### 2. Install dependencies
+### 3. Install dependencies
 
 ```bat
 git clone <this-repo> ai-browser
@@ -39,19 +50,19 @@ cd ai-browser
 npm install
 ```
 
-### 3. Run in development mode
+### 4. Run in development mode
 
 ```bat
 npm run dev
 ```
 
-### 4. Run the test suite (no Electron needed)
+### 5. Run the test suite (no Electron needed)
 
 ```bat
 npm test
 ```
 
-### 5. Test against the built-in quiz server
+### 6. Test against the built-in quiz server
 
 In one terminal:
 ```bat
@@ -70,7 +81,7 @@ questions have been processed. Report any uncertain questions and stop before fi
 submission.
 ```
 
-### 6. Build a Windows installer
+### 7. Build a Windows installer
 
 ```bat
 npm run build
@@ -90,7 +101,7 @@ npm run build
 
 The agent will:
 - Read each question and all answer options from the live page
-- Send them to your local Ollama model for analysis
+- Send them to the selected AI provider (Gemini by default, or local Ollama)
 - Click the chosen answer on the real page
 - Verify the selection was registered
 - Click Next and wait for the next question to load
@@ -114,9 +125,10 @@ src/
 │   └── styles.css           Dark theme
 └── agent/
     ├── agent-controller.js  State machine: IDLE→OBSERVING→ANALYZING→EXECUTING→VERIFYING
+    ├── gemini-client.js     HTTP client for Gemini generateContent
     ├── ollama-client.js     HTTP client for Ollama /api/chat
     ├── page-inspector.js    DOM extraction via executeJavaScript
-    └── quiz-analyzer.js     Question→structured answer via Ollama
+    └── quiz-analyzer.js     Question→structured answer via selected provider
 tests/
 ├── quiz-server.js           Local 5-question quiz for smoke testing
 └── test-runner.js           Headless unit tests (no Electron)
@@ -129,7 +141,7 @@ tests/
 ```
 IDLE
  └─► OBSERVING      (inspect active tab DOM)
-      └─► ANALYZING  (send to Ollama, get structured answer)
+      └─► ANALYZING  (send to selected provider, get structured answer)
            └─► EXECUTING    (click answer on real page)
                 └─► VERIFYING    (confirm selection registered)
                      └─► WAITING_FOR_PAGE  (click Next, wait for DOM update)
@@ -138,7 +150,7 @@ IDLE
 At any point:
   PAUSED       ← user clicked Pause, or login/CAPTCHA detected
   COMPLETED    ← no more questions or max steps reached
-  FAILED       ← unrecoverable error (Ollama down, page unreadable)
+  FAILED       ← unrecoverable error (provider unavailable, page unreadable)
   CANCELLED    ← user clicked Stop
 ```
 
@@ -163,10 +175,21 @@ At any point:
 
 | Setting | Default | Description |
 |---------|---------|-------------|
+| AI Provider | `Gemini` | Gemini cloud API or local Ollama |
+| Gemini Model | `gemini-3.5-flash-lite` | Gemini model ID |
+| Gemini API key | Empty | Encrypted locally using Electron `safeStorage` |
 | Ollama Host | `http://127.0.0.1:11434` | URL of your Ollama instance |
-| Model | `qwen2.5:3b` | Any model installed in Ollama |
+| Ollama Model | `qwen2.5:3b` | Any model installed in Ollama |
 | Step delay (ms) | `800` | Pause between steps (increase if LMS is slow) |
 | Max steps | `50` | Safety limit on questions per run |
+
+### Saving Moodle credentials
+
+In AI Sidebar → Settings, enter your Moodle username and password and choose **Save Moodle credentials**.
+They are encrypted locally with Electron `safeStorage`; the AI agent does not receive them. Open
+`https://lms.jspmjscoe.edu.in` and choose **Fill saved Moodle login** when you want to populate the
+login form. The button only works on that exact HTTPS hostname, does not click submit, and should be
+used only on a device you trust. Use **Clear saved credentials** to remove them.
 
 ---
 
@@ -185,6 +208,10 @@ At any point:
 
 ## Troubleshooting
 
+**"Gemini API key is not configured" / Gemini request errors**
+- Enter a valid key in AI Sidebar → Settings, save it, then use **Check Gemini**
+- Confirm internet access and that your Google AI Studio project/key can use the selected model
+
 **"Cannot reach Ollama"**
 - Make sure `ollama serve` is running (it starts automatically on Windows after install)
 - Check the host is `http://127.0.0.1:11434` in Settings
@@ -201,10 +228,10 @@ At any point:
 **Agent answers incorrectly**
 - `qwen2.5:3b` is a small model; accuracy varies by subject
 - Review the reasoning column in the Results panel
-- For factual/calculation questions, confidence < 0.7 will be flagged as uncertain and skipped
+- Low-confidence model answers are still attempted and flagged for review. If the agent cannot produce a usable answer or find answer options, it pauses so you can answer manually and click Resume.
 
 **Slow performance**
-- On i3-1215U, expect ~3–8 seconds per question (DOM extraction + Ollama inference)
+- Ollama latency depends on your hardware/model; Gemini latency depends on network and service load
 - Reduce `max_tokens` by switching to a faster model like `qwen2.5:1.5b` (`ollama pull qwen2.5:1.5b`)
 
 ---
@@ -213,3 +240,4 @@ At any point:
 
 MIT — for personal educational use. Check your institution's academic integrity policy
 before using any AI assistance on assessed coursework.
+

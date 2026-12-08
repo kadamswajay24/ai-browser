@@ -2,7 +2,7 @@
 
 const {
   app, BrowserWindow, BrowserView,
-  ipcMain, session, shell, Menu,
+  ipcMain, session, shell, Menu, safeStorage,
 } = require('electron');
 const path  = require('path');
 const Store = require('electron-store');
@@ -10,6 +10,7 @@ const { v4: uuidv4 } = require('uuid');
 
 const AgentController = require('../agent/agent-controller');
 const OllamaClient    = require('../agent/ollama-client');
+const GeminiClient    = require('../agent/gemini-client');
 const PageInspector   = require('../agent/page-inspector');
 
 // ── Security: block non-http(s) navigation ────────────────────────────────────
@@ -104,6 +105,7 @@ function createTab(url = 'about:blank') {
   // ── Per-tab AgentController ───────────────────────────────────────────────
   const agent = new AgentController({
     store,
+    getGeminiApiKey: readGeminiKey,
     sendToRenderer: makeTabSender(tabId),
   });
 
@@ -127,8 +129,13 @@ function createTab(url = 'about:blank') {
   });
 
   wc.on('page-title-updated', (_, title) => updateTab(tabId, { title }));
-  wc.on('did-fail-load', (_, code, desc) => {
-    if (code !== -3) updateTab(tabId, { loading: false, title: `Error: ${desc}` });
+  wc.on('did-fail-load', (_, code, desc, failedUrl, isMainFrame) => {
+    if (!isMainFrame || code === -3) return;
+    updateTab(tabId, {
+      loading: false,
+      url: failedUrl || wc.getURL(),
+      title: `Error: ${desc}`,
+    });
   });
   wc.on('console-message', (_, level, msg) => {
     if (DEV) console.log(`[TAB-${tabId.slice(0, 6)}]`, msg);
@@ -287,8 +294,100 @@ ipcMain.handle('ollama-check', async (_, { host, model }) =>
   new OllamaClient({ host, model }).healthCheck()
 );
 
+ipcMain.handle('gemini-check', async () => {
+  try {
+    return await new GeminiClient({ apiKey: readGeminiKey(), model: store.get('aiModel', 'gemini-3.5-flash-lite') }).healthCheck();
+  } catch (err) { return { ok: false, error: err.message }; }
+});
+
+function readGeminiKey() {
+  const encrypted = store.get('geminiApiKeyEncrypted', '');
+  if (!encrypted) return '';
+  if (!safeStorage.isEncryptionAvailable()) throw new Error('Secure key storage is unavailable on this system.');
+  return safeStorage.decryptString(Buffer.from(encrypted, 'base64'));
+}
+
+function readMoodleCredentials() {
+  const encrypted = store.get('moodleCredentialsEncrypted', '');
+  if (!encrypted) return null;
+  if (!safeStorage.isEncryptionAvailable()) throw new Error('Secure credential storage is unavailable on this system.');
+  const creds = JSON.parse(safeStorage.decryptString(Buffer.from(encrypted, 'base64')));
+  if (typeof creds.username !== 'string' || typeof creds.password !== 'string') throw new Error('Saved Moodle credentials are invalid.');
+  return creds;
+}
+
+ipcMain.handle('moodle-credentials-save', async (_, { username, password } = {}) => {
+  username = String(username || '').trim();
+  password = String(password || '');
+  if (!username || !password) return { ok: false, error: 'Enter both Moodle username and password.' };
+  if (!safeStorage.isEncryptionAvailable()) return { ok: false, error: 'Secure credential storage is unavailable; credentials were not saved.' };
+  store.set('moodleCredentialsEncrypted', safeStorage.encryptString(JSON.stringify({ username, password })).toString('base64'));
+  return { ok: true };
+});
+
+ipcMain.handle('moodle-credentials-clear', async () => {
+  store.delete('moodleCredentialsEncrypted');
+  return { ok: true };
+});
+
+async function fillMoodleLogin(tab) {
+  if (!tab) return { ok: false, error: 'No active tab.' };
+  let current;
+  try { current = new URL(tab.view.webContents.getURL()); } catch (_) { return { ok: false, error: 'Open the Moodle login page first.' }; }
+  if (current.protocol !== 'https:' || current.hostname !== 'lms.jspmjscoe.edu.in') {
+    return { ok: false, error: 'For safety, saved credentials can only be filled on https://lms.jspmjscoe.edu.in.' };
+  }
+  let creds;
+  try { creds = readMoodleCredentials(); } catch (err) { return { ok: false, error: err.message }; }
+  if (!creds) return { ok: false, error: 'No saved Moodle credentials. Add them in Settings first.' };
+  try {
+    const fillForm = (credentials) => {
+      const visible = el => !!(el && !el.disabled && el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden');
+      const password = [...document.querySelectorAll('input[type="password"]')].find(visible);
+      const username = [...document.querySelectorAll('input:not([type]), input[type="text"], input[type="email"]')]
+        .filter(visible)
+        .find(el => /user|login|email|account/i.test(`${el.name} ${el.id} ${el.autocomplete}`));
+      if (!password) return { ok: false, error: 'Could not find a visible password field on this page.' };
+      if (!username) return { ok: false, error: 'Could not find a visible username field on this page.' };
+      const setValue = (el, value) => {
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+        setter.call(el, value);
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+      };
+      setValue(username, credentials.username);
+      setValue(password, credentials.password);
+      username.focus();
+      return { ok: true };
+    };
+    return await tab.view.webContents.executeJavaScript(`(${fillForm.toString()})(${JSON.stringify(creds)})`, true);
+  } catch (_) { return { ok: false, error: 'Could not fill the Moodle login form. Check that the login page is loaded.' }; }
+}
+
+ipcMain.handle('moodle-credentials-fill', async () => fillMoodleLogin(tabs.get(activeTabId)));
+
+ipcMain.handle('moodle-open-and-fill', async () => {
+  const url = 'https://lms.jspmjscoe.edu.in';
+  const tabId = createTab();
+  const tab = tabs.get(tabId);
+  if (!tab) return { ok: false, error: 'Could not open the Moodle site.' };
+  try {
+    await Promise.race([
+      tab.view.webContents.loadURL(url),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('Moodle page took too long to load.')), 30000)),
+    ]);
+    return await fillMoodleLogin(tab);
+  } catch (err) {
+    return { ok: false, error: `Moodle opened, but credentials were not filled: ${err.message}` };
+  }
+});
+
 // ── IPC: settings ─────────────────────────────────────────────────────────────
 ipcMain.handle('settings-get', async () => ({
+  aiProvider:  store.get('aiProvider', 'gemini'),
+  aiModel:     store.get('aiModel', 'gemini-3.5-flash-lite'),
+  hasGeminiKey: Boolean(store.get('geminiApiKeyEncrypted', '')),
+  hasMoodleCredentials: Boolean(store.get('moodleCredentialsEncrypted', '')),
   ollamaHost:  store.get('ollamaHost',  'http://127.0.0.1:11434'),
   ollamaModel: store.get('ollamaModel', 'qwen2.5:3b'),
   maxSteps:    store.get('maxSteps',    50),
@@ -296,10 +395,18 @@ ipcMain.handle('settings-get', async () => ({
 }));
 
 ipcMain.handle('settings-set', async (_, s) => {
-  const allowed = ['ollamaHost', 'ollamaModel', 'maxSteps', 'stepDelay'];
+  const allowed = ['aiProvider', 'aiModel', 'ollamaHost', 'ollamaModel', 'maxSteps', 'stepDelay'];
   for (const [k, v] of Object.entries(s)) {
     if (allowed.includes(k)) store.set(k, v);
   }
+  if (Object.hasOwn(s, 'geminiApiKey')) {
+    const key = String(s.geminiApiKey || '').trim();
+    if (key) {
+      if (!safeStorage.isEncryptionAvailable()) return { ok: false, error: 'Secure key storage is unavailable on this system; API key was not saved.' };
+      store.set('geminiApiKeyEncrypted', safeStorage.encryptString(key).toString('base64'));
+    }
+  }
+  if (s.clearGeminiApiKey === true) store.delete('geminiApiKeyEncrypted');
   return { ok: true };
 });
 
@@ -349,3 +456,4 @@ app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) creat
 app.on('before-quit', () => {
   for (const [, t] of tabs) t.agent.stop().catch(() => {});
 });
+

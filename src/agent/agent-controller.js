@@ -2,6 +2,7 @@
 
 const { v4: uuidv4 } = require('uuid');
 const OllamaClient   = require('./ollama-client');
+const GeminiClient   = require('./gemini-client');
 const PageInspector  = require('./page-inspector');
 const QuizAnalyzer   = require('./quiz-analyzer');
 
@@ -23,8 +24,9 @@ const NAV_TIMEOUT_MS      = 14000;
 const DOM_QUIET_MS        = 700;
 
 class AgentController {
-  constructor({ store, sendToRenderer }) {
+  constructor({ store, getGeminiApiKey, sendToRenderer }) {
     this.store  = store;
+    this.getGeminiApiKey = getGeminiApiKey || (() => '');
     this.send   = sendToRenderer;
     // Full reset of every field so no stale state survives between quiz runs
     this._fullReset();
@@ -67,13 +69,18 @@ class AgentController {
     // ── Full reset before every new quiz run ──────────────────────────────
     this._fullReset();   // BUG4 FIX: was only resetting subset of fields
 
-    const host  = this.store.get('ollamaHost',  'http://127.0.0.1:11434');
-    const model = this.store.get('ollamaModel', 'qwen2.5:3b');
+    const provider = this.store.get('aiProvider', 'gemini');
+    const model = this.store.get('aiModel', provider === 'ollama' ? 'qwen2.5:3b' : 'gemini-3.5-flash-lite');
+    const host  = this.store.get('ollamaHost', 'http://127.0.0.1:11434');
     this._stepDelay = Number(this.store.get('stepDelay', 1000)) || 1000;
     this._maxSteps  = Number(this.store.get('maxSteps',  50))   || 50;
 
-    this._ollama    = new OllamaClient({ host, model });
-    this._analyzer  = new QuizAnalyzer(this._ollama);
+    const apiKey = this.getGeminiApiKey();
+    const client = provider === 'ollama'
+      ? new OllamaClient({ host, model: this.store.get('ollamaModel', model) })
+      : new GeminiClient({ apiKey, model });
+    this._ollama    = client;
+    this._analyzer  = new QuizAnalyzer(client);
     this._inspector = new PageInspector(webContents);
     this._webContents = webContents;
     this._tabId     = tabId;
@@ -83,14 +90,14 @@ class AgentController {
     this._setState(STATE.OBSERVING);
     this._log('info', `New run started — task: "${instruction.slice(0, 80)}"`);
 
-    // Verify Ollama reachability
-    const health = await this._ollama.healthCheck();
+    // Verify the selected AI provider before inspecting or acting on the page.
+    const health = await client.healthCheck();
     if (!health.ok) {
       this._setState(STATE.FAILED);
-      this._log('error', `Ollama unreachable at ${host}: ${health.error}`);
-      throw new Error(`Ollama not reachable: ${health.error}`);
+      this._log('error', `${provider} unavailable: ${health.error}`);
+      throw new Error(`${provider === 'ollama' ? 'Ollama' : 'Gemini'} not available: ${health.error}`);
     }
-    this._log('info', `Ollama OK — ${health.modelAvailable ? model + ' ✓' : 'model not listed, attempting anyway'}`);
+    this._log('info', `${provider === 'ollama' ? 'Ollama' : 'Gemini'} OK — ${model}${health.modelAvailable === false ? ' (model not listed; attempting anyway)' : ''}`);
 
     // Snapshot starting URL so we can detect if we leave the quiz domain
     try {
@@ -147,7 +154,7 @@ class AgentController {
 
   // ── Main loop ──────────────────────────────────────────────────────────────
   async _runLoop() {
-    while (!this._cancelFlag && this._stepCount < this._maxSteps) {
+    runLoop: while (!this._cancelFlag && this._stepCount < this._maxSteps) {
       await this._checkPause();
       if (this._cancelFlag) break;
 
@@ -166,10 +173,17 @@ class AgentController {
       // ── Safety gates ───────────────────────────────────────────────────────
       const gate = this._checkSafetyGates(meta, pageText, controls, quiz);
       if (gate === 'stop')   break;
-      if (gate === 'pause')  return;
+      if (gate === 'pause') {
+        await this._checkPause();
+        if (this._cancelFlag) break runLoop;
+        this._lastQuestionText = null;
+        this._stuckCount = 0;
+        continue runLoop;
+      }
 
       // ── No question detected ───────────────────────────────────────────────
-      if (!quiz.found || !quiz.hasOptions) {
+      const hasAnyQuestion = quiz.found && (quiz.hasOptions || quiz.hasInput);
+      if (!hasAnyQuestion) {
         if (this._stepCount === 1) {
           this._setState(STATE.FAILED);
           this._log('error', 'No quiz question found. Navigate to an active quiz question, then start.');
@@ -177,21 +191,32 @@ class AgentController {
           return;
         }
         this._log('info', 'No question on this page — quiz may be complete or between pages.');
-        // Wait briefly in case page is still loading
         await this._sleep(2000);
         const snapshot2 = await this._observe();
         if (!snapshot2?.quiz?.found) {
           this._log('info', 'Still no question — treating as end of quiz.');
           break;
         }
-        // Re-enter loop with fresh snapshot
         continue;
       }
 
+      // ── Collect all questions on this page (supports multi-question pages) ──
+      const pageQuestions = Array.isArray(quiz.questions) && quiz.questions.length > 0
+        ? quiz.questions
+        : [quiz];
+
+      const makeKey = (q) => [
+        (q.progressText || '').trim(),
+        (q.questionText || '').trim().replace(/\s+/g, ' ').slice(0, 200),
+        (q.options || []).map(o => o.text).join('|').slice(0, 200),
+      ].join('::');
+
+      const pendingQuestions = pageQuestions.filter(q => !q.answered && !this._seenQuestions.has(makeKey(q)));
+      const activeList = pendingQuestions.length > 0 ? pendingQuestions : [pageQuestions[0]];
+
       // ── Stuck detection ────────────────────────────────────────────────────
-      // BUG1 FIX: compare normalized text, track per-run in instance vars
-      const normQ = (quiz.questionText || '').trim().replace(/\s+/g, ' ');
-      if (normQ && normQ === this._lastQuestionText) {
+      const pageKey = activeList.map(makeKey).join('||');
+      if (pageKey && pageKey === this._lastQuestionText) {
         this._stuckCount++;
         this._log('warn', `Same question repeated (${this._stuckCount}/3) — Next may not have fired`);
         if (this._stuckCount >= 3) {
@@ -199,68 +224,118 @@ class AgentController {
           this._setState(STATE.FAILED);
           break;
         }
-        // Force a next-click retry without re-answering
         this._log('info', 'Retrying Next click for stuck question...');
+        const preHash = await this._inspector.getPageHash().catch(() => ({ hash: 0, url: '' }));
         const retried = await this._clickNext(controls, this._currentLms);
-        if (retried) { await this._waitForPageChange(); continue; }
+        if (retried) { await this._waitForPageChange(preHash); continue; }
         break;
       } else {
         this._stuckCount = 0;
-        this._lastQuestionText = normQ;
+        this._lastQuestionText = pageKey;
       }
 
-      // Log question and options
-      this._log('info', `Q: ${quiz.questionText.slice(0, 160)}`);
-      this._log('info', `Type: ${quiz.questionType} | Options: ${quiz.options.length}`);
-      const LABELS = ['A','B','C','D','E','F'];
-      quiz.options.forEach((o, i) => this._log('info', `  ${LABELS[i] || i}) ${o.text.slice(0, 100)}`));
+      const LABELS = ['A','B','C','D','E','F','G','H','I','J'];
 
-      // ── ANALYZE ────────────────────────────────────────────────────────────
-      this._setState(STATE.ANALYZING);
-      const analysis = await this._analyzeWithRetry(quiz, pageText);
+      for (let qi = 0; qi < activeList.length; qi++) {
+        await this._checkPause();
+        if (this._cancelFlag) break;
 
-      if (!analysis.canAnswer) {
-        this._log('warn', `Skipping — low confidence: ${analysis.reasoning?.slice(0, 80)}`);
+        const q = activeList[qi];
+        const qKey = makeKey(q);
+        if (q.answered) continue;
+
+        if (activeList.length > 1) {
+          this._log('info', `── Page question ${qi + 1}/${activeList.length} ──`);
+        }
+        this._log('info', `Q: ${q.questionText.slice(0, 160)}`);
+        this._log('info', `Type: ${q.questionType} | Options: ${(q.options || []).length}`);
+        (q.options || []).forEach((o, i) => this._log('info', `  ${LABELS[i] || i}) ${o.text.slice(0, 100)}`));
+
+        // Optional visual capture for Gemini when question contains images/diagrams
+        let imageBase64 = null;
+        if (q.hasVisualMedia && q.boundingRect && this._ollama?.apiKey !== undefined) {
+          imageBase64 = await this._inspector.captureQuestionImage(q.boundingRect);
+          if (imageBase64) this._log('info', 'Captured question visual for multimodal analysis.');
+        }
+
+        // ── ANALYZE ──────────────────────────────────────────────────────────
+        this._setState(STATE.ANALYZING);
+        const analysis = await this._analyzeWithRetry(q, pageText, imageBase64);
+
+        if (!analysis.canAnswer) {
+          this._log('warn', `Could not produce a usable answer: ${analysis.reasoning?.slice(0, 120)}`);
+          this._recordResult({
+            question: q.questionText.slice(0, 160), status: 'uncertain',
+            reason: analysis.reasoning, confidence: analysis.confidence,
+          });
+          // Pause instead of silently skipping the question
+          await this._pauseAndWait(
+            `Unable to answer question automatically (${analysis.reasoning?.slice(0, 80) || 'no valid answer'}). Please answer manually and click Resume.`
+          );
+          if (this._cancelFlag) break runLoop;
+          continue runLoop;
+        }
+
+        this._log('info', `→ [${analysis.rawLabels.join(',') || 'TEXT'}] "${analysis.chosenTexts.join('; ').slice(0, 80)}" conf=${(analysis.confidence * 100).toFixed(0)}%`);
+        this._log('info', `  Reason: ${analysis.reasoning.slice(0, 120)}`);
+
+        // ── EXECUTE: select/fill answer ──────────────────────────────────────
+        this._setState(STATE.EXECUTING);
+        let anyClicked = false;
+        let verified = false;
+
+        if (q.questionType === 'text-input' || q.questionType === 'number-input') {
+          const r = await this._inspector.fillInput(q.inputSelector, analysis.textAnswer);
+          anyClicked = Boolean(r?.ok);
+          verified = anyClicked;
+        } else if (q.questionType === 'dropdown') {
+          const target = analysis.selectedOptions[0]?.value ?? analysis.chosenTexts[0];
+          const r = await this._inspector.selectDropdown(q.inputSelector, target);
+          anyClicked = Boolean(r?.ok);
+          verified = anyClicked;
+        } else {
+          anyClicked = await this._selectAnswers(analysis);
+          this._setState(STATE.VERIFYING);
+          await this._sleep(350);
+          verified = await this._verifySelection(analysis);
+        }
+
+        this._seenQuestions.add(qKey);
         this._recordResult({
-          question: quiz.questionText.slice(0, 160), status: 'uncertain',
-          reason: analysis.reasoning, confidence: analysis.confidence,
+          question:   q.questionText.slice(0, 180),
+          chosen:     analysis.chosenTexts,
+          verified,
+          confidence: analysis.confidence,
+          reasoning:  analysis.reasoning.slice(0, 200),
+          status:     !anyClicked ? 'click-failed' : verified ? 'answered' : 'answered-unverified',
         });
-        // Advance past uncertain question
-        const ok = await this._clickNext(controls, this._currentLms);
-        if (!ok) { this._log('error', 'No Next found after uncertain. Stopping.'); break; }
-        await this._waitForPageChange();
-        continue;
       }
 
-      this._log('info', `→ [${analysis.rawLabels.join(',')}] "${analysis.chosenTexts.join('; ').slice(0, 80)}" conf=${(analysis.confidence * 100).toFixed(0)}%`);
-      this._log('info', `  Reason: ${analysis.reasoning.slice(0, 100)}`);
+      if (this._cancelFlag) break;
 
-      // ── EXECUTE: select answer ─────────────────────────────────────────────
-      this._setState(STATE.EXECUTING);
-      const anyClicked = await this._selectAnswers(analysis);
-
-      // ── VERIFY ────────────────────────────────────────────────────────────
-      this._setState(STATE.VERIFYING);
-      await this._sleep(350);
-      const verified = await this._verifySelection(analysis);
-
-      this._recordResult({
-        question:   quiz.questionText.slice(0, 180),
-        chosen:     analysis.chosenTexts,
-        verified,
-        confidence: analysis.confidence,
-        reasoning:  analysis.reasoning.slice(0, 200),
-        status:     !anyClicked ? 'click-failed' : verified ? 'answered' : 'answered-unverified',
-      });
+      // ── Check if Moodle nav block shows any unanswered questions before Finish ─
+      if (controls?.submit && !controls?.next) {
+        const navStatus = await this._inspector.getQuizNavStatus().catch(() => null);
+        const unansweredMsg = navStatus?.supported && navStatus.unanswered.length > 0
+          ? ` (${navStatus.unanswered.length} unanswered in nav: #${navStatus.unanswered.map(u => u.number).join(', #')})`
+          : '';
+        await this._pauseAndWait(
+          `⚠ Finish/Submit button detected${unansweredMsg} — stopping before final submission. Human confirmation required.`,
+          { requiresConfirmation: true, controls, navStatus }
+        );
+        if (this._cancelFlag) break runLoop;
+        continue runLoop;
+      }
 
       // ── NAVIGATE: click Next ───────────────────────────────────────────────
       await this._sleep(this._stepDelay);
+      const preHash = await this._inspector.getPageHash().catch(() => ({ hash: 0, url: '' }));
       const advanced = await this._clickNext(controls, this._currentLms);
       if (!advanced) {
         this._log('warn', 'No Next button found. Stopping.');
         break;
       }
-      await this._waitForPageChange();
+      await this._waitForPageChange(preHash);
     }
 
     if (!this._cancelFlag) this._setState(STATE.COMPLETED);
@@ -320,24 +395,29 @@ class AgentController {
     return 'ok';
   }
 
-  // ── Analyze with one retry on failure ─────────────────────────────────────
-  async _analyzeWithRetry(quiz, pageText) {
+  // ── Analyze with one retry on failure or unparseable result ────────────────
+  async _analyzeWithRetry(quiz, pageText, imageBase64 = null) {
+    let lastResult = null;
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
         const result = await this._analyzer.analyzeQuestion({
-          questionText: quiz.questionText,
-          questionType: quiz.questionType,
-          options:      quiz.options,
-          instruction:  this.instruction,
-          pageContext:  (pageText || '').slice(0, 600),
+          questionText:  quiz.questionText,
+          questionType:  quiz.questionType,
+          options:       quiz.options,
+          instruction:   this.instruction,
+          pageContext:   (pageText || '').slice(0, 1200),
+          inputSelector: quiz.inputSelector || null,
+          imageBase64:   imageBase64 || null,
         });
-        return result;
+        if (result.canAnswer) return result;
+        lastResult = result;
+        this._log('warn', `Analysis attempt ${attempt + 1} returned no usable answer: ${result.reasoning}`);
       } catch (err) {
         this._log('warn', `Analysis attempt ${attempt + 1} failed: ${err.message}`);
-        await this._sleep(800);
       }
+      await this._sleep(800);
     }
-    return {
+    return lastResult || {
       canAnswer: false, confidence: 0, reasoning: 'Analysis failed after retries.',
       chosenTexts: [], selectedSelectors: [], selectedOptions: [], rawLabels: [],
     };
@@ -389,21 +469,30 @@ class AgentController {
     return anyClicked;
   }
 
-  // ── Verify selection state ─────────────────────────────────────────────────
+  // ── Verify selection state (checks every selected option, retries if needed) ─
   async _verifySelection(analysis) {
     if (analysis.selectedSelectors.length === 0) return false;
     try {
-      // BUG3 FIX: use dynamic selector re-query, not cached selector
-      const vr = await this._inspector.verifySelection(analysis.selectedSelectors[0]);
-      const checked = vr?.checked === true || vr?.selected === true;
-      if (checked) {
-        this._log('info', '✓ Selection state verified (checked=true)');
+      let allOk = true;
+      for (const sel of analysis.selectedSelectors) {
+        const vr = await this._inspector.verifySelection(sel);
+        const checked = vr?.checked === true || vr?.selected === true;
+        if (!checked) {
+          this._log('warn', `Selection not confirmed for ${sel} — retrying input click`);
+          await this._inspector.clickByInputValue(sel);
+          await this._sleep(150);
+          const vr2 = await this._inspector.verifySelection(sel);
+          if (!(vr2?.checked === true || vr2?.selected === true)) {
+            allOk = false;
+          }
+        }
+      }
+      if (allOk) {
+        this._log('info', '✓ Selection state verified');
         return true;
       }
-      // Not all Moodle themes set .checked on radios after JS click;
-      // trust that click() ran without error
-      this._log('info', 'checked attr unclear — trusting click succeeded');
-      return true; // optimistic: if click didn't throw, consider it done
+      this._log('warn', 'One or more selections could not be confirmed as checked');
+      return false;
     } catch (_) {
       return false;
     }
@@ -442,35 +531,51 @@ class AgentController {
   }
 
   // ── Wait for page to change after Next ────────────────────────────────────
-  async _waitForPageChange() {
+  async _waitForPageChange(preHash) {
     this._setState(STATE.WAITING_FOR_PAGE);
 
-    // BUG2 FIX: capture hash AFTER clicking Next (not before, which was stale)
-    const pre = await this._inspector.getPageHash().catch(() => ({ hash: 0, url: '' }));
+    const pre = preHash || await this._inspector.getPageHash().catch(() => ({ hash: 0, url: '' }));
+    const wc = this._webContents;
+    const deadline = Date.now() + NAV_TIMEOUT_MS;
 
-    await this._inspector.waitForDOMQuiet(NAV_TIMEOUT_MS, DOM_QUIET_MS);
-    await this._sleep(400);
+    let sawNavigation = false;
+    const onLoad = () => { sawNavigation = true; };
+    if (wc && typeof wc.on === 'function') {
+      wc.on('did-finish-load', onLoad);
+      wc.on('did-navigate-in-page', onLoad);
+    }
 
-    const post = await this._inspector.getPageHash().catch(() => ({ hash: 0, url: '' }));
+    try {
+      let post = pre;
+      // Poll until navigation finishes AND content/URL changes (or timeout / cancel)
+      while (!this._cancelFlag && Date.now() < deadline) {
+        await this._sleep(250);
+        if (this._cancelFlag) return;
 
-    const hashChanged = pre.hash !== post.hash;
-    const urlChanged  = pre.url  !== post.url;
+        const isLoading = wc && typeof wc.isLoading === 'function' ? wc.isLoading() : false;
+        if (isLoading) continue;
 
-    if (hashChanged || urlChanged) {
-      this._log('info', `✓ Page changed${urlChanged ? ' (URL)' : ' (content)'}`);
-    } else {
-      this._log('warn', 'Page unchanged after Next — waiting extra 2s for slow LMS');
-      await this._sleep(2000);
-      // One more check
-      const post2 = await this._inspector.getPageHash().catch(() => ({ hash: 0 }));
-      if (pre.hash !== post2.hash) {
-        this._log('info', '✓ Page updated after extra wait');
-      } else {
-        this._log('warn', 'Page still same — proceeding anyway (may be same-page question update)');
+        post = await this._inspector.getPageHash().catch(() => ({ hash: pre.hash, url: pre.url }));
+        if (post && !post.error) {
+          const hashChanged = pre.hash !== post.hash;
+          const urlChanged  = pre.url  !== post.url;
+          if (hashChanged || urlChanged || sawNavigation) {
+            await this._sleep(300);
+            this._log('info', `✓ Page changed${urlChanged ? ' (URL)' : ' (content)'}`);
+            this._lastPageUrl = post.url;
+            return;
+          }
+        }
+      }
+
+      this._log('warn', 'Page unchanged after Next — proceeding anyway (may be same-page update)');
+      this._lastPageUrl = post?.url || pre.url;
+    } finally {
+      if (wc && typeof wc.removeListener === 'function') {
+        wc.removeListener('did-finish-load', onLoad);
+        wc.removeListener('did-navigate-in-page', onLoad);
       }
     }
-    // Update stored URL for next cycle
-    this._lastPageUrl = post.url;
   }
 
   // ── Pause helper ───────────────────────────────────────────────────────────
@@ -480,6 +585,15 @@ class AgentController {
     this._log('warn', reason);
     this.send('agent-state', { state: STATE.PAUSED, reason, taskId: this.taskId, ...(extra || {}) });
     this._sendSummary();
+  }
+
+  async _pauseAndWait(reason, extra) {
+    this._pauseWith(reason, extra);
+    await this._checkPause();
+    if (!this._cancelFlag) {
+      this._lastQuestionText = null;
+      this._stuckCount = 0;
+    }
   }
 
   // ── Internals ─────────────────────────────────────────────────────────────
@@ -523,3 +637,4 @@ class AgentController {
 }
 
 module.exports = AgentController;
+

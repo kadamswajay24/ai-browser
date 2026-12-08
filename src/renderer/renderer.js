@@ -109,27 +109,66 @@ function syncButtonsToState(state) {
 async function loadSettings() {
   const s = await api.invoke('settings-get');
   if (!s) return;
+  $('set-provider').value = s.aiProvider ?? 'gemini';
   $('set-host').value     = s.ollamaHost  ?? 'http://127.0.0.1:11434';
-  $('set-model').value    = s.ollamaModel ?? 'qwen2.5:3b';
+  $('set-model').value    = s.aiModel ?? (s.aiProvider === 'ollama' ? (s.ollamaModel ?? 'qwen2.5:3b') : 'gemini-3.5-flash-lite');
+  $('gemini-key-status').textContent = s.hasGeminiKey ? 'Key saved securely' : 'No key saved';
+  $('moodle-credentials-status').textContent = s.hasMoodleCredentials ? 'Credentials saved securely' : 'No credentials saved';
   $('set-delay').value    = s.stepDelay   ?? 1000;
   $('set-maxsteps').value = s.maxSteps    ?? 50;
   appState.maxSteps       = s.maxSteps    ?? 50;
+  updateProviderSettings();
 }
+
+function updateProviderSettings() {
+  const gemini = $('set-provider').value === 'gemini';
+  $('gemini-key-row').style.display = gemini ? 'flex' : 'none';
+  $('gemini-key-actions').style.display = gemini ? 'flex' : 'none';
+  $('ollama-host-row').style.display = gemini ? 'none' : 'flex';
+  $('btn-check-ollama').textContent = `Check ${gemini ? 'Gemini' : 'Ollama'}`;
+}
+
+$('set-provider').addEventListener('change', () => {
+  const previous = $('set-model').value;
+  $('set-model').value = $('set-provider').value === 'gemini'
+    ? (previous.startsWith('gemini-') ? previous : 'gemini-3.5-flash-lite')
+    : (previous.startsWith('qwen') || previous.includes(':') ? previous : 'qwen2.5:3b');
+  updateProviderSettings();
+});
 
 $('btn-save-settings').addEventListener('click', async () => {
   const settings = {
+    aiProvider: $('set-provider').value,
+    aiModel:    $('set-model').value.trim(),
     ollamaHost:  $('set-host').value.trim(),
     ollamaModel: $('set-model').value.trim(),
     stepDelay:   parseInt($('set-delay').value, 10)    || 1000,
     maxSteps:    parseInt($('set-maxsteps').value, 10) || 50,
   };
-  await api.invoke('settings-set', settings);
+  const key = $('set-gemini-key').value.trim();
+  if (key) settings.geminiApiKey = key;
+  const result = await api.invoke('settings-set', settings);
+  if (!result?.ok) {
+    ollamaStatus.style.color = '#ef4444';
+    ollamaStatus.textContent = result?.error || 'Could not save settings.';
+    return;
+  }
+  if (key) {
+    $('set-gemini-key').value = '';
+    $('gemini-key-status').textContent = 'Key saved securely';
+  }
   appState.maxSteps = settings.maxSteps;
   appendLog('info', 'Settings saved.');
 });
 
 $('btn-check-ollama').addEventListener('click', async () => {
   ollamaStatus.textContent = 'Checking…';
+  if ($('set-provider').value === 'gemini') {
+    const res = await api.invoke('gemini-check');
+    ollamaStatus.style.color = res?.ok ? '#22c55e' : '#ef4444';
+    ollamaStatus.textContent = res?.ok ? `✓ Gemini ${res.model} is ready` : `✗ ${res?.error || 'Check failed'}`;
+    return;
+  }
   const host  = $('set-host').value.trim();
   const model = $('set-model').value.trim();
   const res   = await api.invoke('ollama-check', { host, model });
@@ -140,6 +179,59 @@ $('btn-check-ollama').addEventListener('click', async () => {
     ollamaStatus.style.color = '#ef4444';
     ollamaStatus.textContent = `✗ ${res.error}`;
   }
+});
+
+$('btn-clear-gemini-key').addEventListener('click', async () => {
+  const result = await api.invoke('settings-set', { clearGeminiApiKey: true });
+  if (!result?.ok) return;
+  $('set-gemini-key').value = '';
+  $('gemini-key-status').textContent = 'No key saved';
+  ollamaStatus.style.color = '#22c55e';
+  ollamaStatus.textContent = 'Gemini API key cleared.';
+});
+
+$('btn-save-moodle').addEventListener('click', async () => {
+  const status = $('moodle-credentials-status');
+  status.textContent = 'Saving…';
+  const result = await api.invoke('moodle-credentials-save', {
+    username: $('moodle-username').value,
+    password: $('moodle-password').value,
+  });
+  status.textContent = result?.ok ? 'Credentials saved securely' : (result?.error || 'Could not save credentials.');
+  status.style.color = result?.ok ? '#22c55e' : '#ef4444';
+  if (result?.ok) {
+    $('moodle-username').value = '';
+    $('moodle-password').value = '';
+  }
+});
+
+$('btn-clear-moodle').addEventListener('click', async () => {
+  const result = await api.invoke('moodle-credentials-clear');
+  $('moodle-credentials-status').textContent = result?.ok ? 'No credentials saved' : 'Could not clear credentials.';
+  $('moodle-credentials-status').style.color = result?.ok ? '' : '#ef4444';
+  if (result?.ok) {
+    $('moodle-username').value = '';
+    $('moodle-password').value = '';
+  }
+});
+
+$('btn-fill-moodle').addEventListener('click', async () => {
+  const status = $('moodle-credentials-status');
+  status.textContent = 'Filling…';
+  const result = await api.invoke('moodle-credentials-fill');
+  status.textContent = result?.ok ? 'Login fields filled. Review and submit manually.' : (result?.error || 'Could not fill login fields.');
+  status.style.color = result?.ok ? '#22c55e' : '#ef4444';
+});
+
+$('btn-open-moodle-fill').addEventListener('click', async () => {
+  const status = $('moodle-credentials-status');
+  status.textContent = 'Opening Moodle…';
+  status.style.color = '';
+  const result = await api.invoke('moodle-open-and-fill');
+  status.textContent = result?.ok
+    ? 'Moodle opened and login fields filled. Review and submit manually.'
+    : (result?.error || 'Could not open Moodle and fill the login fields.');
+  status.style.color = result?.ok ? '#22c55e' : '#ef4444';
 });
 
 // ── Tab rendering ─────────────────────────────────────────────────────────────
@@ -456,7 +548,7 @@ function _appendResultDOM(result) {
     const chosen = Array.isArray(result.chosen) ? result.chosen : [result.chosen];
     aEl.textContent = `✓ ${chosen.join('; ')}${result.status === 'answered-unverified' ? ' (unverified)' : ''}`;
   } else if (result.status === 'uncertain') {
-    aEl.textContent = '⚠ Uncertain — skipped';
+    aEl.textContent = '⚠ Uncertain — answer manually, then Resume';
   } else {
     aEl.textContent = `✗ ${result.error ?? result.status}`;
   }
@@ -512,3 +604,4 @@ $('btn-close').addEventListener('click',    () => api.send('win-close'));
 })();
 
 appendLog('info', 'AI Browser ready. Each tab has its own independent AI agent.');
+

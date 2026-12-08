@@ -89,8 +89,8 @@ async function main() {
     assert('selector is #q1b',  result.selectedSelectors[0] === '#q1b');
   });
 
-  // ── 5. Low confidence → canAnswer false ─────────────────────────────────────
-  await section('QuizAnalyzer: low confidence → canAnswer false', async () => {
+  // ── 5. Low confidence is attempted but flagged ──────────────────────────────
+  await section('QuizAnalyzer: low confidence still produces a best-effort answer', async () => {
     const analyzer = new QuizAnalyzer(mockOllama('A', 0.3));
     const result = await analyzer.analyzeQuestion({
       questionText: 'Ambiguous question?',
@@ -98,7 +98,9 @@ async function main() {
       options: [{ id:'a1', text:'Option A', selector:'#a1' }, { id:'a2', text:'Option B', selector:'#a2' }],
       instruction: 'test',
     });
-    assert('canAnswer false (conf < 0.45)', result.canAnswer === false);
+    assert('best-effort answer is available', result.canAnswer === true);
+    assert('selected first model choice', result.chosenTexts[0] === 'Option A');
+    assert('low confidence is flagged', result.uncertaintyNote.includes('Low confidence'));
   });
 
   // ── 6. Empty question guard ──────────────────────────────────────────────────
@@ -201,6 +203,122 @@ async function main() {
     assert('canAnswer true',                result.canAnswer === true);
     assert('chose Right answer',            result.chosenTexts[0] === 'Right answer');
     assert('selectedSelectors empty (ok)',  result.selectedSelectors.length === 0);  // no id → agent uses text
+  });
+
+  // ── 14. Supports >6 options (up to J) ────────────────────────────────────────
+  await section('QuizAnalyzer: supports >6 options (option H)', async () => {
+    const analyzer = new QuizAnalyzer(mockOllama('H', 0.91));
+    const options = ['A','B','C','D','E','F','G','H'].map((l, i) => ({
+      id: `opt${i}`, text: `Choice ${l}`, selector: `#opt${i}`,
+    }));
+    const result = await analyzer.analyzeQuestion({
+      questionText: 'Pick the 8th option.', questionType: 'single-choice', options, instruction: 'test',
+    });
+    assert('canAnswer true', result.canAnswer === true);
+    assert('chose Choice H', result.chosenTexts[0] === 'Choice H');
+    assert('selector #opt7', result.selectedSelectors[0] === '#opt7');
+  });
+
+  // ── 15. Free-text / numerical input support ──────────────────────────────────
+  await section('QuizAnalyzer: number-input / text-input support', async () => {
+    const analyzer = new QuizAnalyzer(mockOllama('42', 0.99));
+    const result = await analyzer.analyzeQuestion({
+      questionText: 'What is 6 * 7?',
+      questionType: 'number-input',
+      options: [],
+      inputSelector: '#num1',
+      instruction: 'Math quiz',
+    });
+    assert('canAnswer true',        result.canAnswer === true);
+    assert('textAnswer is "42"',    result.textAnswer === '42');
+    assert('selector is #num1',     result.selectedSelectors[0] === '#num1');
+  });
+
+  // ── 16. Prompt includes instruction, pageContext, and reason-first schema ────
+  await section('QuizAnalyzer: prompt includes context & reason-first schema', async () => {
+    let capturedSystem = '';
+    let capturedUser = '';
+    const spyClient = {
+      chatJSON: async (sys, usr) => {
+        capturedSystem = sys;
+        capturedUser = usr;
+        return { ok: true, data: { reason: 'Because X', answer: 'A', confidence: 0.95 } };
+      },
+    };
+    const analyzer = new QuizAnalyzer(spyClient);
+    await analyzer.analyzeQuestion({
+      questionText: 'What is X?',
+      questionType: 'single-choice',
+      options: [{ id: 'a', text: 'Answer X', selector: '#a' }],
+      instruction: 'Operating Systems midterm',
+      pageContext: 'Passage: X stands for POSIX.',
+    });
+    assert('prompt includes instruction', capturedUser.includes('Operating Systems midterm'));
+    assert('prompt includes pageContext', capturedUser.includes('Passage: X stands for POSIX.'));
+    assert('reason comes before answer in template',
+      capturedUser.indexOf('"reason":') < capturedUser.indexOf('"answer":'));
+    assert('system instructs step-by-step reason first',
+      capturedSystem.includes('BEFORE choosing'));
+  });
+
+  await section('AgentController: resume continues after a manual-answer pause', async () => {
+    const AgentController = require('../src/agent/agent-controller');
+    const agent = new AgentController({ store: {}, sendToRenderer: () => {} });
+    agent._lastQuestionText = 'previous question';
+    agent._stuckCount = 2;
+    const waiting = agent._pauseAndWait('Answer this question manually.');
+
+    assert('agent waits in PAUSED state', agent.state === 'PAUSED');
+    agent.resume();
+    await waiting;
+    assert('resume releases the paused run', agent.state === 'OBSERVING' && !agent._pauseFlag);
+    assert('resume clears stale stuck detection', agent._lastQuestionText === null && agent._stuckCount === 0);
+  });
+
+  // ── 17. PageInspector: multi-question + text-input + dropdown extraction ─────
+  await section('PageInspector: multi-question, dropdown, and text-input extraction', async () => {
+    const { JSDOM } = require('jsdom');
+    const PageInspector = require('../src/agent/page-inspector');
+    const dom = new JSDOM(`<!DOCTYPE html><html><body class="path-mod-quiz">
+      <div class="que">
+        <div class="qtext">Question 1: Pick A</div>
+        <div class="answer">
+          <input type="radio" id="q1_a" name="q1" value="0"><label for="q1_a">Alpha</label>
+          <input type="radio" id="q1_b" name="q1" value="1"><label for="q1_b">Beta</label>
+        </div>
+      </div>
+      <div class="que">
+        <div class="qtext">Question 2: Compute <code>2 + 2</code></div>
+        <div class="answer">
+          <input type="number" id="q2_num" name="q2_num">
+        </div>
+      </div>
+      <div class="que">
+        <div class="qtext">Question 3: Select protocol</div>
+        <div class="answer">
+          <select id="q3_sel" name="q3_sel">
+            <option value="">Choose...</option>
+            <option value="tcp">TCP</option>
+            <option value="udp">UDP</option>
+          </select>
+        </div>
+      </div>
+    </body></html>`, { runScripts: 'outside-only' });
+
+    if (!dom.window.CSS) dom.window.CSS = { escape: (s) => String(s).replace(/([^\w-])/g, '\\$1') };
+    const mockWc = {
+      executeJavaScript: async (src) => dom.window.eval(src),
+    };
+    const inspector = new PageInspector(mockWc);
+    const quiz = await inspector.extractQuiz();
+    assert('found is true', quiz.found === true);
+    assert('extracted all 3 questions', Array.isArray(quiz.questions) && quiz.questions.length === 3,
+      `got ${quiz.questions?.length}`);
+    assert('q1 is single-choice', quiz.questions[0].questionType === 'single-choice');
+    assert('q2 is number-input', quiz.questions[1].questionType === 'number-input');
+    assert('q2 has inputSelector #q2_num', quiz.questions[1].inputSelector === '#q2_num');
+    assert('q3 is dropdown', quiz.questions[2].questionType === 'dropdown');
+    assert('q3 has 2 real options', quiz.questions[2].options.length === 2);
   });
 
   // ── Summary ────────────────────────────────────────────────────────────────────

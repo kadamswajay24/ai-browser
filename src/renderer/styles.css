@@ -313,7 +313,10 @@ textarea { resize: vertical; }
   padding: 3px 14px !important;
 }
 .settings-row label { min-width: 110px; color: var(--text2); font-size: 11px; }
-.settings-row input { flex: 1; }
+.settings-row.settings-note { display: block; color: var(--text2); font-size: 10px; line-height: 1.5; }
+.settings-row strong { font-size: 11px; color: var(--text); }
+#sidebar-settings hr { border: 0; border-top: 1px solid var(--border); margin: 8px 14px; }
+.settings-row input, .settings-row select { flex: 1; min-width: 0; }
 #sidebar-settings button { margin: 6px 14px 2px; width: calc(100% - 28px); }
 #ollama-status { font-size: 11px; padding: 4px 14px 8px; color: var(--text2); }
 

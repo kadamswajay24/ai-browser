@@ -68,13 +68,26 @@
     <!-- Settings -->
     <details id="sidebar-settings">
       <summary>⚙ Settings</summary>
-      <div class="settings-row"><label>Ollama Host</label><input id="set-host"     type="text" value="http://127.0.0.1:11434"></div>
-      <div class="settings-row"><label>Model</label>      <input id="set-model"    type="text" value="qwen2.5:3b"></div>
+      <div class="settings-row"><label>AI Provider</label><select id="set-provider"><option value="gemini">Google Gemini (cloud)</option><option value="ollama">Ollama (local)</option></select></div>
+      <div class="settings-row"><label>Model</label><input id="set-model" type="text" value="gemini-3.5-flash-lite"></div>
+      <div class="settings-row" id="gemini-key-row"><label>Gemini API key</label><input id="set-gemini-key" type="password" autocomplete="off" placeholder="Paste key (stored encrypted)"></div>
+      <div class="settings-row" id="gemini-key-actions"><span id="gemini-key-status">No key saved</span><button id="btn-clear-gemini-key" type="button">Clear key</button></div>
+      <div class="settings-row" id="ollama-host-row"><label>Ollama Host</label><input id="set-host" type="text" value="http://127.0.0.1:11434"></div>
+      <hr>
+      <div class="settings-row"><strong>Moodle login (lms.jspmjscoe.edu.in)</strong></div>
+      <div class="settings-row"><label>Username</label><input id="moodle-username" type="text" autocomplete="username"></div>
+      <div class="settings-row"><label>Password</label><input id="moodle-password" type="password" autocomplete="new-password"></div>
+      <button id="btn-save-moodle" type="button">Save Moodle credentials</button>
+      <button id="btn-clear-moodle" type="button">Clear saved credentials</button>
+      <div class="settings-row"><span id="moodle-credentials-status" aria-live="polite">No credentials saved</span></div>
+      <button id="btn-fill-moodle" type="button">Fill saved Moodle login</button>
+      <button id="btn-open-moodle-fill" type="button">Open Moodle &amp; fill login</button>
+      <div class="settings-row settings-note">Credentials are encrypted locally. Filling is manual, only on the exact HTTPS Moodle site, and never submits the form.</div>
       <div class="settings-row"><label>Step delay (ms)</label><input id="set-delay" type="number" value="1000" min="200" max="5000"></div>
       <div class="settings-row"><label>Max steps</label>  <input id="set-maxsteps" type="number" value="50" min="1" max="200"></div>
       <button id="btn-save-settings">Save</button>
-      <button id="btn-check-ollama">Check Ollama</button>
-      <div id="ollama-status"></div>
+      <button id="btn-check-ollama">Check provider</button>
+      <div id="ollama-status" aria-live="polite"></div>
     </details>
 
     <!-- Task input -->
@@ -121,3 +134,4 @@
 <script src="renderer.js"></script>
 </body>
 </html>
+

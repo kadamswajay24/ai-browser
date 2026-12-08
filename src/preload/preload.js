@@ -11,7 +11,8 @@ const ALLOWED_SEND = new Set([
 const ALLOWED_INVOKE = new Set([
   'tab-list',
   'agent-start','agent-pause','agent-resume','agent-stop','agent-status',
-  'ollama-check',
+  'ollama-check','gemini-check',
+  'moodle-credentials-save','moodle-credentials-clear','moodle-credentials-fill','moodle-open-and-fill',
   'settings-get','settings-set',
   'inspect-page',
 ]);
